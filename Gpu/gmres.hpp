@@ -1,5 +1,7 @@
 #pragma once
 #include "CsrMatrix.hpp"
+#include "f16.hpp"
+#include "f20.hpp"
 #include <cstddef>
 #include <vector>
 
@@ -11,14 +13,18 @@
 // friends, see CMakeLists.txt) so that one source tree can be built as several
 // accessor variants side by side; bench/collect.sh relies on that to sweep the
 // storage policy without editing this file. Unset means "use the default here".
+//
+// f16 and f20 are valid choices for any of the three *ST types (that is what
+// their headers are included for); AT must stay a native arithmetic type, and
+// the accessors static_assert that it does.
 #ifndef GMRES_AT
 #define GMRES_AT double
 #endif
 #ifndef GMRES_MST
-#define GMRES_MST float
+#define GMRES_MST double
 #endif
 #ifndef GMRES_BASIS_ST
-#define GMRES_BASIS_ST double
+#define GMRES_BASIS_ST float
 #endif
 #ifndef GMRES_VST
 #define GMRES_VST double

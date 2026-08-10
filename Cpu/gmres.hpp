@@ -1,16 +1,38 @@
 #pragma once
 #include "CsrMatrix.hpp"
+#include "f16.hpp"
+#include "f20.hpp"
 #include <cstddef>
 #include <vector>
-#include "f20.hpp"
 
 // Mixed-precision storage policy. AT is the type every BLAS kernel accumulates
 // in; the *ST types are what actually sits in memory. Change them here only --
 // gmres.cpp and main.cpp both read these.
-using AT = double;       // arithmetic type (all accumulation)
-using MST = float;       // matrix value storage
-using BasisST = f20;   // Krylov basis storage  (the O(n*m) array)
-using VST = double;      // vector storage        (b, x, residual)
+//
+// Each one can also be overridden at configure time (-DGMRES_BASIS_ST=float and
+// friends), matching the GPU tree, so one source tree can be built as several
+// accessor variants side by side. Unset means "use the default here".
+//
+// f16 and f20 are valid choices for any of the three *ST types (that is what
+// their headers are included for); AT must stay a native arithmetic type, and
+// the accessors static_assert that it does.
+#ifndef GMRES_AT
+#define GMRES_AT double
+#endif
+#ifndef GMRES_MST
+#define GMRES_MST float
+#endif
+#ifndef GMRES_BASIS_ST
+#define GMRES_BASIS_ST f20
+#endif
+#ifndef GMRES_VST
+#define GMRES_VST double
+#endif
+
+using AT = GMRES_AT;            // arithmetic type (all accumulation)
+using MST = GMRES_MST;          // matrix value storage
+using BasisST = GMRES_BASIS_ST; // Krylov basis storage  (the O(n*m) array)
+using VST = GMRES_VST;          // vector storage        (b, x, residual)
 
 using Matrix = CsrMatrix<MST, std::size_t>;
 using Vector = std::vector<VST>;

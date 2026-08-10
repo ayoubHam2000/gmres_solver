@@ -1,5 +1,5 @@
 #pragma once
-#include "Accessorf20.hpp"
+#include "Accessor.hpp"
 #include "CsrMatrix.hpp"
 #include <vector>
 #include <cmath>

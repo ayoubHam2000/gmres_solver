@@ -18,7 +18,14 @@
 #
 #     GPU BasisST=double  <->  Ginkgo --storage keep
 #     GPU BasisST=float   <->  Ginkgo --storage reduce1
-#     (no equivalent)     <->  Ginkgo --storage reduce2   (half)
+#     GPU BasisST=f16     <->  Ginkgo --storage reduce2   (both half)
+#     GPU BasisST=f20     <->  (no equivalent)
+#
+# f20 is the 3-byte format in ../Gpu/f20.hpp: 7 exponent bits against f16's 5,
+# so it keeps the whole double range, at the cost of an unaligned access and a
+# software decode. CB-GMRES has nothing like it, so that row stands alone --
+# it is there to be read against GPU basis=f16, which is the same idea with an
+# aligned 2-byte load.
 #
 # Everything else is held fixed at double -- vectors, arithmetic, and the
 # right-hand side -- so that every variant is solving the identical problem and
@@ -108,6 +115,8 @@ done
 GPU_VARIANTS=(
     "basis-f64:float:double:double:double"
     "basis-f32:float:float:double:double"
+    "basis-f20:float:f20:double:double"
+    "basis-f16:float:f16:double:double"
 )
 GKO_VARIANTS=(
     "keep"
@@ -115,8 +124,12 @@ GKO_VARIANTS=(
     "reduce2"
 )
 
+# f20 and f16 are the hand-written packed formats (../Gpu/f20.hpp, f16.hpp).
+# CB-GMRES has no f20 counterpart -- reduce2 is half -- so basis=f20 is a GPU
+# row with no Ginkgo pair, and the f16 pair is the one to read against reduce2.
+
 # Basis precision as a short tag, for grouping in the plots.
-gpu_label()   { case "$1" in basis-f64) echo "GPU basis=f64" ;; basis-f32) echo "GPU basis=f32" ;; *) echo "GPU $1" ;; esac; }
+gpu_label()   { echo "GPU ${1/basis-/basis=}"; }
 gko_label()   { case "$1" in keep) echo "Ginkgo keep (f64)" ;; reduce1) echo "Ginkgo reduce1 (f32)" ;; reduce2) echo "Ginkgo reduce2 (f16)" ;; *) echo "Ginkgo $1" ;; esac; }
 gko_basis()   { case "$1" in keep) echo "f64" ;; reduce1) echo "f32" ;; reduce2) echo "f16" ;; *) echo "?" ;; esac; }
 
@@ -197,8 +210,9 @@ for grid in $GRIDS; do
     for spec in "${GPU_VARIANTS[@]}"; do
         IFS=: read -r name mst basis vst at <<<"$spec"
         label="$(gpu_label "$name")"
-        # f64/f32 tag derived from the BasisST column of the spec.
-        tag="f64"; [ "$basis" = "float" ] && tag="f32"
+        # The variant name already carries the basis precision; the BasisST
+        # column next to it is the spelling nvcc needs, not a tag.
+        tag="${name#basis-}"
         echo "  -> $label"
         set +e
         out="$(run "$BUILD/gpu-$name/gmres_bench" \

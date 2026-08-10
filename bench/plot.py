@@ -28,12 +28,26 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+from matplotlib.lines import Line2D
 
 # ---------------------------------------------------------------------------
-# Palette. Categorical slots are assigned in fixed order and never cycled; the
-# line style and marker carry the implementation as well, so the series are
-# never told apart by hue alone. Validated (light surface #fcfcfb): worst
-# adjacent CVD dE 9.1, worst adjacent normal-vision dE 19.6. Three of the five
+# Encoding. Seven series is past what any palette can separate by hue, and
+# seven hues would be exactly the cycled-palette mistake. So the two things the
+# chart compares get one channel each:
+#
+#     colour + marker  ->  basis precision   (f64, f32, f20, f16)
+#     line style       ->  implementation    (GPU solid, Ginkgo dashed)
+#
+# That leaves only four hues to keep apart, and it puts each GPU/Ginkgo pair in
+# the same colour -- which is the comparison this whole directory exists for, so
+# the pairing is now visible rather than something the reader has to reconstruct
+# from the legend.
+#
+# The four are two hues at two lightnesses: hue splits the native IEEE widths
+# (8/4 bytes) from the packed ones (3/2), and dark -> light tracks decreasing
+# width inside each. Slots are assigned in fixed order and never cycled.
+# Validated against surface #fcfcfb over ALL pairs, not just adjacent ones:
+# worst CVD dE 20.4, worst normal-vision dE 19.9, both passes. Two of the four
 # sit below 3:1 against the surface, which obliges the direct end labels and the
 # printed table below -- do not drop either.
 # ---------------------------------------------------------------------------
@@ -44,15 +58,26 @@ MUTED = "#898781"
 GRID = "#e1e0d9"
 AXIS = "#c3c2b7"
 
-# label -> (color, linestyle, marker)
-SERIES = {
-    "GPU basis=f64":        ("#2a78d6", "-",  "o"),
-    "GPU basis=f32":        ("#eb6834", "-",  "s"),
-    "Ginkgo keep (f64)":    ("#1baf7a", "--", "^"),
-    "Ginkgo reduce1 (f32)": ("#eda100", "--", "D"),
-    "Ginkgo reduce2 (f16)": ("#e87ba4", "--", "v"),
+# basis precision -> (colour, marker, bytes per element)
+BASIS = {
+    "f64": ("#1f5fb8", "o", 8),
+    "f32": ("#57a2e0", "s", 4),
+    "f20": ("#a34a12", "D", 3),
+    "f16": ("#f0993a", "^", 2),
 }
-BASIS_BYTES = {"f64": 8, "f32": 4, "f16": 2}
+IMPL_LS = {"gpu": "-", "ginkgo": "--"}
+
+# label -> (implementation, basis precision), in draw order.
+SERIES = {
+    "GPU basis=f64":        ("gpu",    "f64"),
+    "GPU basis=f32":        ("gpu",    "f32"),
+    "GPU basis=f20":        ("gpu",    "f20"),
+    "GPU basis=f16":        ("gpu",    "f16"),
+    "Ginkgo keep (f64)":    ("ginkgo", "f64"),
+    "Ginkgo reduce1 (f32)": ("ginkgo", "f32"),
+    "Ginkgo reduce2 (f16)": ("ginkgo", "f16"),
+}
+BASIS_BYTES = {p: b for p, (_, _, b) in BASIS.items()}
 
 plt.rcParams.update({
     "font.family": "sans-serif",
@@ -103,7 +128,12 @@ def series_order(df):
 
 
 def style(label):
-    return SERIES.get(label, (MUTED, "-", "o"))
+    """(colour, linestyle, marker) for a series, composed from the two channels."""
+    impl, prec = SERIES.get(label, (None, None))
+    if prec not in BASIS:
+        return MUTED, "-", "o"
+    color, marker, _ = BASIS[prec]
+    return color, IMPL_LS.get(impl, "-"), marker
 
 
 def end_labels(ax, points):
@@ -162,6 +192,43 @@ def coincident(df, value, labels):
     return out
 
 
+def encoding_legend(ax, labels):
+    """Two small legends instead of one seven-row block: the hues, then the two
+    line styles. Listing all seven combinations would be three times as wide and
+    would still leave the reader to notice that colour means precision -- this
+    way the legend states the encoding, and the direct end labels at the right
+    name the individual lines."""
+    present_prec = [p for p in BASIS if any(SERIES[l][1] == p for l in labels)]
+    present_impl = [i for i in IMPL_LS if any(SERIES[l][0] == i for l in labels)]
+
+    swatches = [Line2D([], [], color=BASIS[p][0], marker=BASIS[p][1],
+                       linestyle="-", linewidth=2.4, markersize=6,
+                       markeredgecolor=SURFACE, markeredgewidth=1.2,
+                       label=f"{p}  ({BASIS[p][2]} B)")
+                for p in present_prec]
+    styles = [Line2D([], [], color=INK_2, linestyle=IMPL_LS[i], linewidth=2,
+                     label={"gpu": "GPU (this repo)", "ginkgo": "Ginkgo CB-GMRES"}[i])
+              for i in present_impl]
+
+    # Stacked, both left-aligned. Side by side reads more compactly but the
+    # first block is as wide as the axes once there are four precisions, so the
+    # second would land on top of it.
+    first = ax.legend(handles=swatches, loc="upper left",
+                      bbox_to_anchor=(0.0, -0.15), ncols=len(swatches),
+                      title="Krylov basis storage", alignment="left",
+                      fontsize=8.5, labelcolor=INK_2, columnspacing=1.4,
+                      handletextpad=0.6)
+    first.get_title().set(fontsize=8, color=MUTED)
+    ax.add_artist(first)  # a second legend() call would otherwise replace it
+
+    second = ax.legend(handles=styles, loc="upper left",
+                       bbox_to_anchor=(0.0, -0.33), ncols=len(styles),
+                       title="implementation", alignment="left",
+                       fontsize=8.5, labelcolor=INK_2, columnspacing=1.4,
+                       handletextpad=0.6)
+    second.get_title().set(fontsize=8, color=MUTED)
+
+
 def line_chart(df, value, title, ylabel, path, logy=True, note=None):
     fig, ax = plt.subplots(figsize=(8.2, 4.8))
     labels = series_order(df)
@@ -211,11 +278,9 @@ def line_chart(df, value, title, ylabel, path, logy=True, note=None):
     ax.grid(True, which="minor", axis="both", linewidth=0.4, alpha=0.5)
     for side in ("top", "right"):
         ax.spines[side].set_visible(False)
-    # Below the axes: with five series and a log scale there is no interior
+    # Below the axes: with seven series and a log scale there is no interior
     # corner that stays clear of the data at every problem size.
-    ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.16), ncols=3,
-              fontsize=8.5, labelcolor=INK_2, columnspacing=1.6,
-              handletextpad=0.6)
+    encoding_legend(ax, labels)
 
     # Direct labels are the relief for the sub-3:1 slots; leave room for them.
     ax.margins(x=0.02)
@@ -248,7 +313,10 @@ def accessor_chart(df, path):
     ypos = range(len(labels))
     rel_tol = float(d["rel_tol"].iloc[0])
 
-    fig, axes = plt.subplots(1, 3, figsize=(12.6, 3.7), sharey=True)
+    # Height follows the bar count, so adding a variant widens the figure's rows
+    # instead of squeezing them.
+    fig, axes = plt.subplots(1, 3, figsize=(12.6, 1.4 + 0.46 * len(labels)),
+                             sharey=True)
     panels = [
         ("total_s", "time (s)"),
         ("true_residual_rel", "true relative residual"),
@@ -257,8 +325,14 @@ def accessor_chart(df, path):
     for ax, (col, xlabel) in zip(axes, panels):
         vals = [d.loc[lab, col] for lab in labels]
         colors = [style(lab)[0] for lab in labels]
+        # A GPU variant and its Ginkgo counterpart share a hue by design. Bars
+        # have no line style to carry the implementation, so it becomes texture
+        # here -- otherwise the two bars of a pair would be indistinguishable
+        # once the reader stops tracking the row labels.
+        hatches = [None if SERIES.get(lab, ("gpu", ""))[0] == "gpu" else "///"
+                   for lab in labels]
         bars = ax.barh(list(ypos), vals, color=colors, height=0.62,
-                       edgecolor=SURFACE, linewidth=2, zorder=3)
+                       edgecolor=SURFACE, linewidth=2, hatch=hatches, zorder=3)
         ax.set_xlabel(xlabel)
         ax.set_xlim(0, max(vals) * 1.28)
         if col == "true_residual_rel":
@@ -274,8 +348,8 @@ def accessor_chart(df, path):
         for side in ("top", "right", "left"):
             ax.spines[side].set_visible(False)
         ax.tick_params(axis="y", length=0)
-        # A value on every bar is fine here: five bars, and the numbers are the
-        # comparison itself.
+        # A value on every bar is fine here: one bar per variant, and the
+        # numbers are the comparison itself.
         for bar, v in zip(bars, vals):
             ax.annotate(f"{v:.3g}", xy=(bar.get_width(),
                                         bar.get_y() + bar.get_height() / 2),

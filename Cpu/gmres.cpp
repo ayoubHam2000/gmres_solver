@@ -30,7 +30,7 @@ Result gmres_solver(const Matrix &A, const Vector &b, Vector &x, const Options &
     // order eps(BasisST) * ||w||. Testing against an absolute constant is
     // scale-dependent and testing against 0 never fires, so compare the
     // orthogonalized ||w|| to the ||w|| we started the step with.
-    constexpr double breakdown_rel = std::numeric_limits<float>::epsilon();
+    constexpr double breakdown_rel = storage_eps_v<BasisST>;
 
     auto converged = [&](double residual_abs, double residual_rel) {
         // residual at iteration k
@@ -57,8 +57,11 @@ Result gmres_solver(const Matrix &A, const Vector &b, Vector &x, const Options &
     std::vector<double> sn(m);
 
     //buffer
-    Vector r(b.size(), 0);
-    std::vector<BasisST> w(b.size(), BasisST(0));
+    // Value-initialized rather than filled with 0: the all-zero-bytes value is
+    // +0.0 for a native VST and for a packed one alike, and `0` would not
+    // convert to a packed format at all.
+    Vector r(b.size());
+    std::vector<BasisST> w(b.size());
 
     while (true)
     {

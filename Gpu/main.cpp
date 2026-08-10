@@ -1,4 +1,5 @@
 #include "gmres.hpp"
+#include "Accessor.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -38,6 +39,40 @@ struct Config {
 //
 // Column indices are emitted in ascending order within each row.
 // ---------------------------------------------------------------------------
+
+// MST and VST are *storage* types: when either is f20 it has no arithmetic
+// operators and does not convert to double, exactly so that nothing outside
+// the accessor layer can accidentally compute in it. The benchmark's own
+// arithmetic is always double, so it goes through the four helpers below --
+// the host-side equivalents of a kernel's load/store. For a native storage
+// type they compile down to the cast or subscript they replace.
+
+// A single storage-typed value, in and out.
+template <typename ST>
+ST storage_from(double val)
+{
+    ST s{};
+    Accessor<ST, double>{&s}.store(0, val);
+    return s;
+}
+
+template <typename ST>
+double storage_to(const ST &s)
+{
+    return ConstAccessor<ST, double>{&s}.load(0);
+}
+
+// An element of a Vector, by index.
+double vec_get(const Vector &v, std::size_t i)
+{
+    return ConstAccessor<VST, double>{v.data()}.load(i);
+}
+
+void vec_set(Vector &v, std::size_t i, double val)
+{
+    Accessor<VST, double>{v.data()}.store(i, val);
+}
+
 Matrix make_conv_diff(std::size_t g, double beta, double sigma)
 {
     const std::size_t N = g * g;
@@ -49,11 +84,11 @@ Matrix make_conv_diff(std::size_t g, double beta, double sigma)
     A.values.reserve(5 * N);
     A.row_ptrs.push_back(0);
 
-    const auto south = static_cast<MST>(-1.0 - beta);
-    const auto west = static_cast<MST>(-1.0 - beta);
-    const auto diag = static_cast<MST>(4.0 + sigma);
-    const auto east = static_cast<MST>(-1.0 + beta);
-    const auto north = static_cast<MST>(-1.0 + beta);
+    const auto south = storage_from<MST>(-1.0 - beta);
+    const auto west = storage_from<MST>(-1.0 - beta);
+    const auto diag = storage_from<MST>(4.0 + sigma);
+    const auto east = storage_from<MST>(-1.0 + beta);
+    const auto north = storage_from<MST>(-1.0 + beta);
 
     for (std::size_t iy = 0; iy < g; ++iy) {
         for (std::size_t ix = 0; ix < g; ++ix) {
@@ -71,14 +106,16 @@ Matrix make_conv_diff(std::size_t g, double beta, double sigma)
 
 // Reference SpMV, done entirely in double and independent of the accessor
 // layer, so the verification below cannot be fooled by a bug in blas_level2.
+// The result still lands in a Vector, so it carries VST's rounding -- that is
+// deliberate: it is the same storage the solver was handed.
 Vector ref_spmv(const Matrix &A, const Vector &x)
 {
-    Vector y(A.num_rows, 0.0);
+    Vector y(A.num_rows);
     for (std::size_t i = 0; i < A.num_rows; ++i) {
         double s = 0.0;
         for (std::size_t k = A.row_ptrs[i]; k < A.row_ptrs[i + 1]; ++k)
-            s += static_cast<double>(A.values[k]) * x[A.col_idxs[k]];
-        y[i] = s;
+            s += storage_to(A.values[k]) * vec_get(x, A.col_idxs[k]);
+        vec_set(y, i, s);
     }
     return y;
 }
@@ -86,7 +123,10 @@ Vector ref_spmv(const Matrix &A, const Vector &x)
 double ref_norm2(const Vector &v)
 {
     double s = 0.0;
-    for (double e : v) s += e * e;
+    for (std::size_t i = 0; i < v.size(); ++i) {
+        const double e = vec_get(v, i);
+        s += e * e;
+    }
     return std::sqrt(s);
 }
 
@@ -184,7 +224,11 @@ Config parse_args(int argc, char **argv)
 
 const char *type_name(std::size_t sz)
 {
-    return sz == sizeof(float) ? "float" : sz == sizeof(double) ? "double" : "?";
+    return sz == F16_SIZE ? "f16"
+         : sz == F20_SIZE ? "f20"
+         : sz == sizeof(float) ? "float"
+         : sz == sizeof(double) ? "double"
+         : "?";
 }
 
 } // namespace
@@ -204,7 +248,7 @@ int main(int argc, char **argv)
     // Manufactured solution: pick x*, set b = A x*, so the error is knowable.
     Vector x_exact(N);
     for (std::size_t i = 0; i < N; ++i)
-        x_exact[i] = 1.0 + 0.5 * std::sin(0.01 * static_cast<double>(i));
+        vec_set(x_exact, i, 1.0 + 0.5 * std::sin(0.01 * static_cast<double>(i)));
     const Vector b = ref_spmv(A, x_exact);
     const double b_norm = ref_norm2(b);
 
@@ -249,7 +293,9 @@ int main(int argc, char **argv)
     double total = 0.0;
 
     for (int run = 0; run < cfg.repeat; ++run) {
-        x.assign(N, 0.0); // cold start every repetition
+        // Cold start every repetition. VST{} is the all-zero-bytes value for
+        // both a native type and f20, so this needs no per-type spelling.
+        x.assign(N, VST{});
 
         const auto t0 = std::chrono::steady_clock::now();
         res = gmres_solver(A, b, x, opts);
@@ -273,10 +319,8 @@ int main(int argc, char **argv)
     Vector resid = ref_spmv(A, x);
     double err = 0.0;
     for (std::size_t i = 0; i < N; ++i) {
-        resid[i] = b[i] - resid[i];
-        // The cast keeps this compiling when VST is narrower than double --
-        // std::max needs both arguments to be the same type.
-        err = std::max(err, static_cast<double>(std::abs(x[i] - x_exact[i])));
+        vec_set(resid, i, vec_get(b, i) - vec_get(resid, i));
+        err = std::max(err, std::abs(vec_get(x, i) - vec_get(x_exact, i)));
     }
     const double true_abs = ref_norm2(resid);
     const double true_rel = true_abs / b_norm;

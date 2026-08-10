@@ -104,6 +104,9 @@ option(GMRES_NATIVE "Build with -march=native (not portable between machines)" O
 set(GMRES_HEADERS
     Accessor.hpp
     CsrMatrix.hpp
+    packed_storage.hpp
+    f16.hpp
+    f20.hpp
     cuda_utils.cuh
     blas_level1.cuh
     blas_level2.cuh
@@ -119,7 +122,7 @@ target_include_directories(gmres PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 # agree -- a mismatch here would be an ODR violation, not just a wrong banner.
 set(GMRES_AT "" CACHE STRING "arithmetic type override, e.g. double")
 set(GMRES_MST "" CACHE STRING "matrix value storage type override, e.g. float")
-set(GMRES_BASIS_ST "" CACHE STRING "Krylov basis storage type override, e.g. float")
+set(GMRES_BASIS_ST "" CACHE STRING "Krylov basis storage type override, e.g. float or f20")
 set(GMRES_VST "" CACHE STRING "vector storage type override, e.g. double")
 foreach(gmres_type AT MST BASIS_ST VST)
     if(GMRES_${gmres_type})

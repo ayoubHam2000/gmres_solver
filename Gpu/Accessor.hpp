@@ -1,19 +1,27 @@
 #pragma once
 #include <cstddef>
+#include <type_traits>
+
+#include "f16.hpp"
+#include "f20.hpp"
+#include "packed_storage.hpp"
 
 // The accessors are the only place that knows the difference between the
 // storage type ST (what sits in memory) and the arithmetic type AT (what the
 // kernels compute in). On the GPU the pointer they wrap is a *device* pointer,
 // so load/store must be callable from a kernel; everything else is unchanged
 // from the CPU version.
-#if defined(__CUDACC__)
-#define GMRES_HD __host__ __device__
-#else
-#define GMRES_HD
-#endif
+//
+// A native ST is read with a plain subscript. A packed one (f16, f20) goes
+// through its packed_storage specialization -- see packed_storage.hpp for how
+// a format registers itself. Nothing below names a format, so a new one costs
+// no edit here.
 
 template <typename ST, typename AT>
 class ConstAccessor {
+    static_assert(!packed_storage<AT>::value,
+                  "AT must be a native arithmetic type, never a packed format");
+
 private:
     const ST *data_;
 
@@ -24,12 +32,19 @@ public:
     GMRES_HD explicit ConstAccessor(const ST *data) noexcept : data_(data) {}
 
     GMRES_HD AT load(std::size_t i) const noexcept {
-        return static_cast<AT>(this->data_[i]);
+        if constexpr (packed_storage<ST>::value) {
+            return static_cast<AT>(packed_storage<ST>::load(this->data_, i));
+        } else {
+            return static_cast<AT>(this->data_[i]);
+        }
     }
 };
 
 template <typename ST, typename AT>
 class Accessor {
+    static_assert(!packed_storage<AT>::value,
+                  "AT must be a native arithmetic type, never a packed format");
+
 private:
     ST *data_;
 
@@ -40,11 +55,19 @@ public:
     GMRES_HD explicit Accessor(ST *data) noexcept : data_(data) {}
 
     GMRES_HD AT load(std::size_t i) const noexcept {
-        return static_cast<AT> (this->data_[i]);
+        if constexpr (packed_storage<ST>::value) {
+            return static_cast<AT>(packed_storage<ST>::load(this->data_, i));
+        } else {
+            return static_cast<AT>(this->data_[i]);
+        }
     }
 
     GMRES_HD void store(std::size_t i, const AT val) const noexcept {
-        this->data_[i] = static_cast<ST>(val);
+        if constexpr (packed_storage<ST>::value) {
+            packed_storage<ST>::store(this->data_, i, static_cast<double>(val));
+        } else {
+            this->data_[i] = static_cast<ST>(val);
+        }
     }
 
     GMRES_HD ConstAccessor<ST, AT> to_const() const noexcept {
