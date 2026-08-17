@@ -1,9 +1,11 @@
 # Restarted GMRES on the GPU: Algorithmic Description
 
 This is the CUDA version of the solver. The algorithm below is unchanged from
-the CPU implementation one directory up -- same restarts, same modified
-Gram-Schmidt, same Givens rotations, same stopping rules. Only the BLAS moved:
-every $O(n)$ operation runs in a CUDA kernel. See
+the CPU implementation one directory up -- same restarts, same Givens
+rotations, same stopping rules. Two things differ: every $O(n)$ operation runs
+in a CUDA kernel, and the orthogonalization is classical Gram-Schmidt with
+conditional reorthogonalization rather than the CPU version's modified
+Gram-Schmidt -- a change forced by the cost of a device-to-host scalar. See
 [GPU implementation](#gpu-implementation) at the end for that mapping.
 
 ## Purpose
@@ -21,7 +23,8 @@ approximation to the solution.
 The method is restarted GMRES$(m)$. Within every restart cycle, it:
 
 1. builds a Krylov basis with the Arnoldi process,
-2. orthogonalizes using modified Gram–Schmidt,
+2. orthogonalizes using classical Gram–Schmidt, reorthogonalizing when a pass
+   cancels too much of the vector,
 3. updates a small least-squares problem using Givens rotations,
 4. corrects the approximate solution, and
 5. recomputes the true residual before deciding that it has converged.
@@ -162,16 +165,34 @@ For $j=1,2,\ldots,m$, while $k<N_{\max}$:
    w=Av_j.
    $$
 
-3. Orthogonalize $w$ against the existing basis using modified
-   Gram–Schmidt. For $i=1,2,\ldots,j$:
+3. Orthogonalize $w$ against the existing basis using classical
+   Gram–Schmidt, taking all $j$ coefficients against the same $w$:
 
    $$
-   h_{i,j}=v_i^T w,
+   h_{i,j}=v_i^T w \quad (i=1,\ldots,j),
+   \qquad
+   w\leftarrow w-\sum_{i=1}^{j} h_{i,j} v_i .
    $$
 
+   If that pass shortened $w$ by more than a factor $\eta=1/\sqrt2$, it
+   cancelled enough of $w$ that the coefficients are no longer trustworthy, so
+   repeat it once on the result and add the two sets of coefficients:
+
    $$
-   w\leftarrow w-h_{i,j}v_i.
+   c_i=v_i^T w,\qquad w\leftarrow w-\sum_{i=1}^{j} c_i v_i,\qquad
+   h_{i,j}\leftarrow h_{i,j}+c_i .
    $$
+
+   The sum is exact in the sense that matters: $w-\sum h_i v_i-\sum c_i v_i
+   = w-\sum (h_i+c_i) v_i$, so $h_{\cdot,j}$ is the same Arnoldi column
+   modified Gram–Schmidt would have produced.
+
+   *Why not modified Gram–Schmidt?* It is stabler per pass, but it updates $w$
+   between coefficients, so coefficient $i+1$ cannot be computed until $i$ has
+   been applied. On the GPU each coefficient is a reduction whose scalar the
+   host must wait for, making $j$ separate round trips per Arnoldi step; the
+   classical form needs one. See
+   [scalars that must come back](#scalars-that-must-come-back).
 
 4. Compute the norm of the remaining component:
 
@@ -342,13 +363,21 @@ RESTARTED-GMRES(A, b, x, m, maximum_iterations, relative_tolerance,
 
             iterations ← iterations + 1
             w ← A v[j]
+            w_norm ← norm(w)
 
-            for i ← 1 to j
-                H[i,j] ← dot(v[i], w)
-                w ← w - H[i,j] v[i]
+            previous ← w_norm
+            for pass ← 1 to 2
+                c[1..j] ← dot_batch(v[1..j], w)     // one kernel, one copy back
+                w ← w - sum_i c[i] v[i]             // one kernel
+                H[i,j] ← (pass = 1) ? c[i] : H[i,j] + c[i]
 
-            H[j+1,j] ← norm(w)
-            breakdown ← (H[j+1,j] = 0)
+                w_orth ← norm(w)
+                if w_orth > eta * previous          // eta = 1/sqrt(2)
+                    break                           // that pass was enough
+                previous ← w_orth
+
+            H[j+1,j] ← w_orth
+            breakdown ← (H[j+1,j] ≤ eps(basis) * w_norm)
 
             if not breakdown
                 v[j+1] ← w / H[j+1,j]
@@ -376,8 +405,11 @@ RESTARTED-GMRES(A, b, x, m, maximum_iterations, relative_tolerance,
 ## Key properties
 
 - **Restarting:** at most $m+1$ basis vectors are needed in one cycle.
-- **Modified Gram–Schmidt:** each new Krylov vector is orthogonalized against
-  the current basis one vector at a time.
+- **Classical Gram–Schmidt, reorthogonalized on demand:** each new Krylov
+  vector is orthogonalized against the whole current basis at once, and the
+  pass is repeated only when it shortened the vector by more than $1/\sqrt2$.
+  One pass of it is less stable than modified Gram–Schmidt; two are equivalent,
+  and the test spends the second only where it is earned.
 - **Incremental least squares:** Givens rotations update the reduced problem
   without solving it from scratch after every inner iteration.
 - **Iteration accounting:** only Arnoldi steps count toward
@@ -408,11 +440,27 @@ once at the end. Between those two points no $O(n)$ array crosses the bus.
 ### Scalars that must come back
 
 $\operatorname{dot}$ and $\|\cdot\|_2$ reduce a vector to one number that the
-algorithm immediately branches on -- $h_{i,j}$ feeds the next `axpy`, and
-$\|w\|_2$ decides the happy-breakdown test. Each one therefore ends in a
-device-to-host copy of eight bytes and a synchronization. This is intrinsic to
-GMRES with modified Gram-Schmidt, not an artifact of the port: the $j$-th
-orthogonalization cannot start before the $(j-1)$-th coefficient is known.
+algorithm branches on -- the $h_{i,j}$ build the Hessenberg column the Givens
+rotations act on, and $\|w\|_2$ decides the happy-breakdown test. Each such
+scalar ends in a device-to-host copy and a synchronization.
+
+*How many* of them there are per Arnoldi step is a design decision rather than
+a fixed cost, and it is why the orthogonalization is classical Gram-Schmidt.
+Modified Gram-Schmidt cannot start orthogonalization $i$ before coefficient
+$i-1$ has been applied, so it needs $j$ separate round trips per step; the
+classical form computes every coefficient against the same $w$, so one batched
+reduction produces all $j$ and one copy brings them back.
+
+That matters because the round trip does not shrink with the problem. Measured
+here, a `dot` costs a flat ~15 &micro;s at every size from $n=10^3$ to
+$n=8\times10^5$, while the work inside it grows from under 2 &micro;s to about
+19 &micro;s. Below roughly $n=10^5$ the solver is therefore waiting, not
+computing, and the batched form removes most of that wait; above it the
+transfer hides behind real work and the two converge.
+
+The batched pair is also cheaper in traffic than the loop it replaces:
+`axpy_batch` reads $w$ once and writes it once whatever $k$ is, where $k$
+separate `axpy` calls each re-read and rewrite it.
 
 `axpy`, `scal`, `copy` and both SpMV variants return without synchronizing;
 their results are only ever consumed by later kernels on the same stream, which

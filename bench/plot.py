@@ -410,7 +410,7 @@ def main():
     line_chart(df, "ms_per_iter",
                "Cost per iteration", "ms / iteration",
                args.outdir / "time_per_iter.png",
-               note="divides out the differing iteration counts of MGS vs CGS")
+               note="divides out the differing iteration counts of the two solvers")
     line_chart(df, "true_residual_rel",
                "Accuracy reached", "||b - Ax|| / ||b||, recomputed in double",
                args.outdir / "residual_vs_size.png",
@@ -418,7 +418,7 @@ def main():
     line_chart(df, "iters",
                "Iterations to converge", "Arnoldi steps", logy=False,
                path=args.outdir / "iters_vs_size.png",
-               note="modified Gram-Schmidt (GPU) vs classical + reorth. (Ginkgo)")
+               note="both classical Gram-Schmidt + reorthogonalization; they differ in when\nthe second pass is spent and in where they round")
     accessor_chart(df, args.outdir / "accessor_comparison.png")
     table(df)
 

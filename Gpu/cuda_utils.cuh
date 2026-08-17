@@ -179,6 +179,54 @@ private:
     T *ptr_ = nullptr;
 };
 
+// Page-locked host buffer, the k-element counterpart of PinnedScalar. A batched
+// reduction brings back one scalar per basis vector in a single copy, and that
+// copy is the solver's synchronization point, so it is worth keeping off the
+// staging path too.
+template <typename T>
+class PinnedArray {
+public:
+    PinnedArray() = default;
+    explicit PinnedArray(std::size_t n) { allocate(n); }
+    ~PinnedArray() { release(); }
+
+    PinnedArray(const PinnedArray &) = delete;
+    PinnedArray &operator=(const PinnedArray &) = delete;
+
+    void allocate(std::size_t n)
+    {
+        release();
+        if (n != 0) {
+            void *raw = nullptr;
+            CUDA_CHECK(cudaHostAlloc(&raw, n * sizeof(T), cudaHostAllocDefault));
+            ptr_ = static_cast<T *>(raw);
+        }
+        size_ = n;
+    }
+
+    // Grow-only, matching DeviceArray::ensure.
+    void ensure(std::size_t n)
+    {
+        if (n > size_) allocate(n);
+    }
+
+    T *data() noexcept { return ptr_; }
+    const T *data() const noexcept { return ptr_; }
+    T operator[](std::size_t i) const noexcept { return ptr_[i]; }
+    std::size_t size() const noexcept { return size_; }
+
+private:
+    void release() noexcept
+    {
+        if (ptr_ != nullptr) cudaFreeHost(ptr_);
+        ptr_ = nullptr;
+        size_ = 0;
+    }
+
+    T *ptr_ = nullptr;
+    std::size_t size_ = 0;
+};
+
 // ---------------------------------------------------------------------------
 // Device-resident CSR matrix, uploaded once from a host CsrMatrix.
 // ---------------------------------------------------------------------------

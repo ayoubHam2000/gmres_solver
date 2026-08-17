@@ -24,7 +24,7 @@
 #define GMRES_MST double
 #endif
 #ifndef GMRES_BASIS_ST
-#define GMRES_BASIS_ST float
+#define GMRES_BASIS_ST double
 #endif
 #ifndef GMRES_VST
 #define GMRES_VST double

@@ -57,10 +57,13 @@ numbers would flatter Ginkgo, so `collect.sh` records its setup separately in
 `setup_s` and `plot.py` plots `best_s + setup_s`. `setup_s` is 0 on the GPU rows
 because that cost is already inside `best_s`.
 
-Iteration counts differ a little between the two regardless: the hand-written
-solver uses modified Gram-Schmidt, CB-GMRES uses classical Gram-Schmidt with
-reorthogonalization. That is a property of the two algorithms, not a bug —
-`plots/time_per_iter.png` divides it out.
+Iteration counts still differ a little between the two. Both now orthogonalize
+by classical Gram-Schmidt with reorthogonalization — the hand-written solver
+used modified Gram-Schmidt until its `j+1` synchronizing dot products per
+Arnoldi step turned out to dominate the runtime below ~10⁵ unknowns — but they
+differ in when they spend the second pass and in where they round. That is a
+property of the two implementations, not a bug; `plots/time_per_iter.png`
+divides it out.
 
 ## Output
 

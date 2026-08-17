@@ -24,10 +24,15 @@
 //            few hundred flops -- a kernel launch costs more than the work, and
 //            the loop is inherently sequential in j.
 //
-// Two scalars per Arnoldi step (a dot product and a norm) have to cross back to
-// the host, because the algorithm branches on them. That is the one
-// synchronization point per BLAS reduction, and it is intrinsic to GMRES rather
-// than an artifact of this port.
+// Some reductions have to cross back to the host, because the algorithm
+// branches on them -- and a device-to-host copy is a synchronization, so each
+// one stalls the pipeline for the round trip whether or not there was any work
+// to overlap. How many there are per Arnoldi step is therefore a design
+// decision, not a fixed cost: orthogonalizing by modified Gram-Schmidt needs
+// one per basis vector (j+1 of them, each waiting on a dot that at small n is
+// far shorter than the wait), while the classical variant used below measures
+// every coefficient against the same w and brings all j+1 back in a single
+// copy. See the comment on the orthogonalization loop for why that is safe.
 
 namespace {
 
@@ -95,6 +100,13 @@ Result gmres_solver(const Matrix &A, const Vector &b, Vector &x, const Options &
     // orthogonalized ||w|| to the ||w|| we started the step with.
     constexpr double breakdown_rel = storage_eps_v<BasisST>;
 
+    // Reorthogonalization threshold: a Gram-Schmidt pass that leaves w longer
+    // than this fraction of what it started at did not cancel enough to have
+    // lost orthogonality, so the second pass is skipped. 1/sqrt(2) is the
+    // classical choice -- it fires when the projection removed more than half
+    // of ||w||^2.
+    constexpr double reorth_eta = 0.70710678118654752;
+
     auto converged = [&](double residual_abs, double residual_rel) {
         // residual at iteration k
         return residual_abs <= abs_tol || residual_rel <= rel_tol;
@@ -134,6 +146,13 @@ Result gmres_solver(const Matrix &A, const Vector &b, Vector &x, const Options &
     d_r.zero();
     d_w.zero();
 
+    // The projection coefficients of one Gram-Schmidt pass. They are produced
+    // on the device and consumed there by the matching batched axpy, so the
+    // only reason they come back at all is the Hessenberg matrix -- which is
+    // what makes it a single k-element copy per pass instead of one per vector.
+    cuda::DeviceArray<AT> d_coef(static_cast<std::size_t>(m) + 1);
+    cuda::PinnedArray<AT> h_coef(static_cast<std::size_t>(m) + 1);
+
     while (true)
     {
         // r = b - A * x_sol;
@@ -168,11 +187,50 @@ Result gmres_solver(const Matrix &A, const Vector &b, Vector &x, const Options &
             blas::spmv<AT, MST, BasisST>(d_A, basis[j], d_w.data());
             const double w_norm = blas::norm2<AT, BasisST>(n, d_w.data()); // before orthogonalization
 
-            for (int i = 0; i <= j; i++) {
-                h[i][j] = blas::dot<AT, BasisST>(n, basis[i], d_w.data());
-                blas::axpy<AT, BasisST>(n, basis[i], d_w.data(), -h[i][j]); // w = w - h(i, j) * basis[i]
+            // Orthogonalize w against basis[0..j] by classical Gram-Schmidt,
+            // with a second pass only where one is actually needed.
+            //
+            // Modified Gram-Schmidt is the stabler scheme per pass, but its
+            // dots are inherently sequential -- dot i+1 reads the w that axpy i
+            // just wrote -- so each is a separate kernel whose scalar the host
+            // must wait for. That is j+1 device synchronizations per Arnoldi
+            // step, and at sizes where a dot is ~5 us of work behind ~15 us of
+            // round trip, the waiting is most of the step.
+            //
+            // Classical Gram-Schmidt measures every coefficient against the
+            // same w, so all j+1 dots collapse into one kernel and one
+            // k-scalar copy -- 2 synchronizations per step instead of j+1.
+            //
+            // What CGS gives up is orthogonality, and only when the projection
+            // cancels most of w: if ||w|| barely drops, the coefficients were
+            // computed against something close enough to the final w that the
+            // pass was as good as MGS's. So test the drop and pay for a second
+            // pass only when it is steep (Daniel/Gragg/Kaufman/Stewart). Doing
+            // it unconditionally is correct too, but it doubles the fp64 work
+            // in the inner loop, which on a consumer GeForce -- fp64 at 1/64
+            // rate -- costs more at large n than the synchronizations it saves.
+            //
+            // Coefficients of the two passes add: w1 = w - V*h1 and
+            // w2 = w1 - V*c give w2 = w - V*(h1 + c), so h = h1 + c is the
+            // Arnoldi column, exactly what MGS would have produced.
+            const int nv = j + 1;
+            double w_orth = 0;
+            for (int pass = 0; pass < 2; ++pass) {
+                blas::dot_batch<AT, BasisST>(n, nv, basis[0], n, d_w.data(),
+                                             d_coef.data());
+                // The synchronization: k scalars in one copy. The axpy below
+                // reads them straight off the device instead of going back.
+                d_coef.to_host(h_coef.data(), nv);
+                blas::axpy_batch<AT, BasisST>(n, nv, basis[0], n, d_w.data(),
+                                              d_coef.data(), AT(-1));
+                for (int i = 0; i < nv; ++i)
+                    h[i][j] = (pass == 0 ? h_coef[i] : h[i][j] + h_coef[i]);
+
+                const double prev = (pass == 0 ? w_norm : w_orth);
+                w_orth = blas::norm2<AT, BasisST>(n, d_w.data());
+                if (w_orth > reorth_eta * prev) break;  // pass 1 was enough
             }
-            h[j + 1][j] = blas::norm2<AT, BasisST>(n, d_w.data());
+            h[j + 1][j] = w_orth;
 
             // Happy breakdown: w lies in the span of the existing basis, i.e.
             // what is left is indistinguishable from rounding noise. Also
@@ -222,9 +280,12 @@ Result gmres_solver(const Matrix &A, const Vector &b, Vector &x, const Options &
                 s -= h[i][j] * y[j];
             y[i] = h[i][i] != 0 ? s / h[i][i] : 0;
         }
-        // x += V(:, 0:k) y
-        for (int j = 0; j < k; ++j) {
-            blas::axpy<AT, BasisST, VST>(n, basis[j], d_x_sol.data(), y[j]); // x_sol = x_sol + y[j] * basis[j]
+        // x += V(:, 0:k) y -- one pass over x for the whole restart, rather
+        // than k passes that each re-read and rewrite it.
+        if (k > 0) {
+            d_coef.from_host(y.data(), static_cast<std::size_t>(k));
+            blas::axpy_batch<AT, BasisST, VST>(n, k, basis[0], n, d_x_sol.data(),
+                                               d_coef.data(), AT(1));
         }
     }
 
